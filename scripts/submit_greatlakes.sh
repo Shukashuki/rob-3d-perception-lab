@@ -13,6 +13,9 @@ account=rob498_rob598s002f26_class
 course="/scratch/${account}_root/$account"
 shared="$course/shared_data"
 personal="$course/$USER"
+if [[ $ROB498_STAGE_ONLY == 1 ]]; then
+    personal="$HOME"
+fi
 test -r "$shared/segmentation/classes.txt"
 test -r "$shared/scannet_plus_plus/data/a08dda47a8/iphone/depth.bin"
 test -d "$personal" && test -w "$personal"
