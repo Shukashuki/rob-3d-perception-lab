@@ -220,6 +220,29 @@ def test_align_to_ground_truth_recovers_a_similarity():
     assert np.allclose(out["sim3"], S, atol=1e-8)
 
 
+@pytest.mark.parametrize("per_frame", [True, False])
+def test_scannetpp_iphone_metadata_formats(tmp_path, per_frame):
+    import json
+    from scripts.prepare_greatlakes import load_poses
+
+    key = "frame_000034"
+    K = [[1400, 0, 960], [0, 1400, 720], [0, 0, 1]]
+    pose = np.eye(4)
+    pose[:3, :3] *= 1.5
+    pose[:3, 3] = [1, 2, 3]
+    if per_frame:
+        meta = {key: {"intrinsic": K, "aligned_pose": pose.tolist()}, "other": {}}
+    else:
+        meta = {"intrinsic": K, "aligned_poses": {key: pose.tolist()}}
+    path = tmp_path / "pose_intrinsic_imu.json"
+    path.write_text(json.dumps(meta))
+    intrinsics, poses = load_poses(path)
+    assert set(poses) == {34}
+    np.testing.assert_allclose(intrinsics[34], K)
+    np.testing.assert_allclose(poses[34][:3, :3], np.eye(3))
+    np.testing.assert_allclose(poses[34][:3, 3], [1, 2, 3])
+
+
 def test_feedforward_geometry_is_evaluated_after_alignment():
     from feedforward import FeedForwardResult, apply_sim3, evaluate_geometry
 

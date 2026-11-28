@@ -42,24 +42,34 @@ def frame_index(key):
 
 def load_poses(path):
     meta = json.loads(path.read_text())
-    K = np.asarray(meta["intrinsic"], dtype=float).reshape(3, 3)
     aligned = meta.get("aligned_poses", meta.get("aligned_pose"))
-    if aligned is None:
-        raise ValueError("pose metadata has no aligned poses")
-    pairs = aligned.items() if isinstance(aligned, dict) else enumerate(aligned)
-    poses = {}
-    for key, value in pairs:
-        if value is None:
+    if "intrinsic" in meta and aligned is not None:
+        pairs = aligned.items() if isinstance(aligned, dict) else enumerate(aligned)
+        records = ((key, pose, meta["intrinsic"]) for key, pose in pairs)
+    else:
+        records = ((key, value.get("aligned_pose"), value.get("intrinsic"))
+                   for key, value in meta.items() if isinstance(value, dict))
+    intrinsics, poses = {}, {}
+    for key, value, intrinsic in records:
+        if value is None or intrinsic is None:
             continue
         pose = np.asarray(value, dtype=float).reshape(4, 4)
+        K = np.asarray(intrinsic, dtype=float).reshape(3, 3)
         if not np.isfinite(pose).all() or not np.allclose(pose[3], [0, 0, 0, 1]):
+            continue
+        if not np.isfinite(K).all() or not np.allclose(K[2], [0, 0, 1]) or min(K[0, 0], K[1, 1]) <= 0:
             continue
         u, singular, vt = np.linalg.svd(pose[:3, :3])
         if singular.min() < 1e-6 or np.linalg.det(u @ vt) < 0:
             continue
         pose[:3, :3] = u @ vt
-        poses[frame_index(key)] = pose
-    return K, poses
+        index = frame_index(key)
+        poses[index] = pose
+        intrinsics[index] = K
+    if not poses:
+        raise ValueError(f"no frames with aligned_pose and intrinsic in {path}; "
+                         f"sample keys: {list(meta)[:5]}")
+    return intrinsics, poses
 
 
 def depth_frames(path, wanted):
@@ -111,12 +121,15 @@ def stage_eval(source, root, scene_id, stride, max_frames, width):
     import open3d as o3d
     from lab1.downstream import _raycasting_scene
 
-    K, poses = load_poses(source / "iphone" / "pose_intrinsic_imu.json")
+    intrinsics, poses = load_poses(source / "iphone" / "pose_intrinsic_imu.json")
     wanted = sorted(poses)[::stride]
     if len(wanted) > max_frames:
         wanted = [wanted[i] for i in np.linspace(0, len(wanted)-1, max_frames).astype(int)]
     if len(wanted) < 32:
         raise ValueError("scene needs at least 32 selected frames for the default VGGT sweep")
+    # Use a shared pinhole camera derived from training views. Reproject each
+    # frame onto it so per-frame ARKit calibration stays consistent with RGB-D.
+    reference_K = np.median([intrinsics[i] for j, i in enumerate(wanted, 1) if j % 8], axis=0)
     depth = depth_frames(source / "iphone" / "depth.bin", set(wanted))
     if set(wanted) - depth.keys():
         raise ValueError("some aligned pose frame indices lack sensor depth")
@@ -142,14 +155,19 @@ def stage_eval(source, root, scene_id, stride, max_frames, width):
             name = f"frame_{index:06d}"
             rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
             z = cv2.resize(depth[index], (width, height), interpolation=cv2.INTER_NEAREST)
+            resize_K = np.diag([width / raw_width, height / raw_height, 1])
+            K = resize_K @ reference_K
+            frame_K = resize_K @ intrinsics[index]
+            if not np.allclose(frame_K, K):
+                warp = K @ np.linalg.inv(frame_K)
+                rgb = cv2.warpPerspective(rgb, warp, (width, height), flags=cv2.INTER_LINEAR)
+                z = cv2.warpPerspective(z, warp, (width, height), flags=cv2.INTER_NEAREST)
             if not (cv2.imwrite(str(target / "images" / f"{name}.jpg"), rgb)
                     and cv2.imwrite(str(target / "depth" / f"{name}.png"), z)):
                 raise OSError(f"could not write frame {name}")
             frames.append(dict(name=name, T_wc=poses[index].tolist()))
     finally:
         capture.release()
-    K[0] *= width / raw_width
-    K[1] *= height / raw_height
     train = [frame["name"] for i, frame in enumerate(frames, 1) if i % 8]
     test = [frame["name"] for i, frame in enumerate(frames, 1) if i % 8 == 0]
     metadata = dict(scene_id=scene_id, width=width, height=height, K=K.tolist(),
