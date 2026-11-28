@@ -44,6 +44,7 @@ dependencies:
       - torchvision==0.20.1
       - open3d==0.18.0               # pinned: TSDF numbers differ across versions
       - plyfile
+      - lz4                          # ScanNet++ iPhone LiDAR depth stream
       # --- Lab 1 ---------------------------------------------------------------
       - lpips==0.1.4                 # C1 reports LPIPS on held-out views
       - opencv-python>=4.9,<4.12     # VGGT dependency; 4.12+ requires numpy 2

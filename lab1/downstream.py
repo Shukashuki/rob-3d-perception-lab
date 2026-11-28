@@ -266,13 +266,74 @@ class TSDFOccupancy(OccupancyQuery):
     def __init__(self, depths, poses, intrinsics, voxel_size_m: float = 0.04,
                  robot_radius_m: float = 0.0, **kwargs):
         """`depths` (V, H, W) metres, `poses` (V, 4, 4) camera-to-world."""
-        raise NotImplementedError("Lab 1 E2: fuse the TSDF baseline")
+        import open3d as o3d
+        from rob498.se3 import inverse
+
+        self.voxel_size = float(voxel_size_m)
+        self.radius = float(robot_radius_m)
+        if self.voxel_size <= 0 or self.radius < 0:
+            raise ValueError("voxel size must be positive and radius nonnegative")
+        self.truncation = max(3 * self.voxel_size, self.radius + 2 * self.voxel_size)
+        self.unknown_occupied = kwargs.pop("unknown_occupied", False)
+        depth_max = kwargs.pop("depth_max_m", 8.0)
+        max_resolution = kwargs.pop("max_resolution", 256)
+        if kwargs:
+            raise TypeError(f"unexpected TSDF options: {sorted(kwargs)}")
+        depths = np.asarray(depths, dtype=np.float32)
+        poses = np.asarray(poses)
+        if depths.ndim != 3 or poses.shape != (len(depths), 4, 4):
+            raise ValueError("expected matching depth maps and 4x4 poses")
+        _, height, width = depths.shape
+        K = np.asarray(intrinsics)
+        fx, fy, cx, cy = K[0, 0], K[1, 1], K[0, 2], K[1, 2]
+        camera = o3d.camera.PinholeCameraIntrinsic(width, height, fx, fy, cx, cy)
+        lo, hi = np.full(3, np.inf), np.full(3, -np.inf)
+        for depth, pose in zip(depths, poses):
+            y, x = np.nonzero(np.isfinite(depth) & (depth > 0) & (depth < depth_max))
+            if len(x):
+                z = depth[y, x]
+                xyz = np.column_stack(((x - cx) * z / fx, (y - cy) * z / fy, z))
+                world = xyz @ pose[:3, :3].T + pose[:3, 3]
+                lo = np.minimum(lo, np.minimum(world.min(axis=0), pose[:3, 3]))
+                hi = np.maximum(hi, np.maximum(world.max(axis=0), pose[:3, 3]))
+        if not np.isfinite(lo).all():
+            raise ValueError("no valid depth measurements")
+        self.origin = lo - self.truncation
+        resolution = int(np.ceil((hi - lo + 2 * self.truncation).max() / self.voxel_size))
+        if resolution > max_resolution:
+            raise ValueError(f"TSDF needs {resolution}³ cells; increase voxel_size_m "
+                             f"or explicitly raise max_resolution ({max_resolution})")
+        integration = o3d.pipelines.integration
+        volume = integration.UniformTSDFVolume(resolution * self.voxel_size, resolution,
+                                               self.truncation, integration.TSDFVolumeColorType.NoColor,
+                                               self.origin)
+        dummy = o3d.geometry.Image(np.zeros((height, width), dtype=np.uint8))
+        for depth, pose in zip(depths, poses):
+            clean = np.where(np.isfinite(depth) & (depth > 0), depth, 0).astype(np.float32)
+            rgbd = o3d.geometry.RGBDImage.create_from_color_and_depth(
+                dummy, o3d.geometry.Image(clean), depth_scale=1.0, depth_trunc=depth_max)
+            volume.integrate(rgbd, camera, inverse(pose))
+        grid = np.asarray(volume.extract_volume_tsdf()).reshape((resolution,) * 3 + (2,))
+        self.tsdf = np.ascontiguousarray(grid[..., 0], dtype=np.float32)
+        self.observed = grid[..., 1] > 0
 
     def is_occupied(self, points: np.ndarray) -> np.ndarray:
-        raise NotImplementedError("Lab 1 E2: TSDF occupancy query")
+        from scipy.ndimage import map_coordinates
+
+        coordinates = ((np.asarray(points) - self.origin) / self.voxel_size - 0.5).T
+        # Reject interpolation if any contributing cell was unobserved.
+        observed = map_coordinates(self.observed, coordinates, order=1,
+                                   output=np.float32, mode="constant", cval=0) >= 1 - 1e-6
+        distance = map_coordinates(self.tsdf, coordinates, order=1, mode="constant", cval=1)
+        collision = np.abs(distance * self.truncation) <= self.radius
+        return np.where(observed, collision, self.unknown_occupied)
 
     def memory_mb(self) -> float:
-        raise NotImplementedError("Lab 1 E2: TSDF resident memory")
+        return (self.tsdf.nbytes + self.observed.nbytes + self.origin.nbytes) / 1024 ** 2
+
+    def describe(self) -> str:
+        return ("Trilinearly interpolated absolute TSDF distance in metres, only "
+                f"from observed cells. Unknown space is {'occupied' if self.unknown_occupied else 'free'}.")
 
 
 class SplatOccupancy(OccupancyQuery):
@@ -295,16 +356,60 @@ class SplatOccupancy(OccupancyQuery):
 
     def __init__(self, model, robot_radius_m: float = 0.0, **kwargs):
         """`model` is a :class:`splatting.SplatModel`, floaters handled your way."""
-        raise NotImplementedError("Lab 1 E2: build the splat occupancy query")
+        from scipy.spatial import cKDTree
+        from scipy.spatial.transform import Rotation
+        if __package__:
+            from .splatting import filter_floaters
+        else:
+            from splatting import filter_floaters
+
+        self.threshold = kwargs.pop("density_threshold", 0.2)
+        if not 0 < self.threshold < 1 or robot_radius_m < 0:
+            raise ValueError("density threshold must be in (0, 1) and radius nonnegative")
+        keep = filter_floaters(model, **kwargs) & (model.opacities >= self.threshold)
+        self.tree = cKDTree(model.means[keep])
+        self.rotations = Rotation.from_quat(model.rotations[keep]).as_matrix()
+        self.variance = model.scales[keep] ** 2 + robot_radius_m ** 2
+        self.cutoff = 2 * np.log(model.opacities[keep] / self.threshold)
+        self.search_radius = np.sqrt(self.variance.max(axis=1) * self.cutoff).max(initial=0)
 
     def is_occupied(self, points: np.ndarray) -> np.ndarray:
-        raise NotImplementedError("Lab 1 E2: splat occupancy query")
+        points = np.asarray(points)
+        occupied = np.zeros(len(points), dtype=bool)
+        for i, candidates in enumerate(self.tree.query_ball_point(points, self.search_radius)):
+            if candidates:
+                delta = points[i] - self.tree.data[candidates]
+                local = np.einsum("ni,nij->nj", delta, self.rotations[candidates])
+                squared_distance = (local ** 2 / self.variance[candidates]).sum(axis=1)
+                occupied[i] = np.any(squared_distance <= self.cutoff[candidates])
+        return occupied
 
     def memory_mb(self) -> float:
-        raise NotImplementedError("Lab 1 E2: splat resident memory")
+        arrays = (self.tree.data, self.tree.indices, self.rotations, self.variance, self.cutoff)
+        return sum(array.nbytes for array in arrays) / 1024 ** 2
+
+    def describe(self) -> str:
+        return f"Maximum opacity-weighted Gaussian response ≥ {self.threshold}, using covariance Σ + r²I."
 
 
-class FeedForwardOccupancy(OccupancyQuery):
+class _PointOccupancy:
+    def _set_points(self, points, radius):
+        from scipy.spatial import cKDTree
+
+        if radius < 0:
+            raise ValueError("robot radius must be nonnegative")
+        self.tree = cKDTree(points)
+        self.radius = float(radius)
+
+    def is_occupied(self, points):
+        distance, _ = self.tree.query(points)
+        return distance <= self.radius
+
+    def memory_mb(self):
+        return (self.tree.data.nbytes + self.tree.indices.nbytes) / 1024 ** 2
+
+
+class FeedForwardOccupancy(_PointOccupancy, OccupancyQuery):
     """Occupancy from the VGGT reconstruction.  [E2]
 
     Remember D2's scale factor. If you aligned with Sim(3) to report ATE, the
@@ -320,16 +425,17 @@ class FeedForwardOccupancy(OccupancyQuery):
     def __init__(self, result, sim3, robot_radius_m: float = 0.0, **kwargs):
         """`result` is a :class:`feedforward.FeedForwardResult`; `sim3` is
         ``align_to_ground_truth(...)["sim3"]``, which puts it in metres."""
-        raise NotImplementedError("Lab 1 E2: build the feed-forward occupancy query")
+        if __package__:
+            from .feedforward import apply_sim3
+        else:
+            from feedforward import apply_sim3
+        self._set_points(apply_sim3(sim3, result.points), robot_radius_m)
 
-    def is_occupied(self, points: np.ndarray) -> np.ndarray:
-        raise NotImplementedError("Lab 1 E2: feed-forward occupancy query")
-
-    def memory_mb(self) -> float:
-        raise NotImplementedError("Lab 1 E2: feed-forward resident memory")
+    def describe(self) -> str:
+        return "Distance to the nearest Sim(3)-aligned VGGT point ≤ robot radius."
 
 
-class SegmentationOccupancy(OccupancyQuery):
+class SegmentationOccupancy(_PointOccupancy, OccupancyQuery):
     """Occupancy from the Part B representation: the segmented sensor cloud.  [E2]
 
     The sensor's own points (back-projected training-view depth,
@@ -345,13 +451,10 @@ class SegmentationOccupancy(OccupancyQuery):
     def __init__(self, points, labels, obstacle_classes, robot_radius_m: float = 0.0,
                  **kwargs):
         """`points` (N, 3) world frame, metres; `labels` (N,) predicted classes."""
-        raise NotImplementedError("Lab 1 E2: build the segmentation occupancy query")
+        self._set_points(np.asarray(points)[np.isin(labels, obstacle_classes)], robot_radius_m)
 
-    def is_occupied(self, points: np.ndarray) -> np.ndarray:
-        raise NotImplementedError("Lab 1 E2: segmentation occupancy query")
-
-    def memory_mb(self) -> float:
-        raise NotImplementedError("Lab 1 E2: segmentation resident memory")
+    def describe(self) -> str:
+        return "Distance to the nearest sensor point predicted to be an obstacle ≤ robot radius."
 
 
 def label_ground_truth_occupancy(
@@ -377,4 +480,10 @@ def label_ground_truth_occupancy(
     space keeps the interiors of furniture out of the count, and
     :func:`sample_task_configurations` already does that for you.
     """
-    raise NotImplementedError("Lab 1 E1: label ground-truth occupancy")
+    import open3d as o3d
+
+    if robot_radius_m < 0:
+        raise ValueError("robot radius must be nonnegative")
+    scene = _raycasting_scene(gt_mesh_vertices, gt_mesh_faces)
+    distances = scene.compute_distance(o3d.core.Tensor(np.asarray(points, np.float32)))
+    return distances.numpy() <= robot_radius_m

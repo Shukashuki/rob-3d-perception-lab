@@ -15,9 +15,13 @@ first and cache their outputs to --out.
 from __future__ import annotations
 
 import argparse
+import hashlib
 import sys
+import time
 import traceback
 from pathlib import Path
+
+import numpy as np
 
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
@@ -27,6 +31,18 @@ from rob498.config import RunManifest              # noqa: E402
 PARTS = ["b", "c", "d", "e"]
 
 
+def eval_scene_digest(scene):
+    """Identify identical scene inputs across different compute hosts."""
+    digest = hashlib.sha256()
+    paths = [scene.root / "cameras.json", scene.root / "mesh.ply"]
+    for name in scene.names:
+        paths.extend([scene.image_path(name), scene.root / "depth" / f"{name}.png"])
+    for path in paths:
+        with path.open("rb") as stream:
+            digest.update(hashlib.file_digest(stream, "sha256").digest())
+    return digest.hexdigest()
+
+
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__,
                                  formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -34,6 +50,15 @@ def main() -> int:
     ap.add_argument("--out", type=Path, default=Path("results"))
     ap.add_argument("--part", choices=[*PARTS, "all"], default="all")
     ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--splat-iterations", type=int, default=30_000)
+    ap.add_argument("--vggt-views", type=int, nargs="+", default=[4, 8, 16, 24])
+    ap.add_argument("--gt-samples", type=int, default=200_000,
+                    help="number of sampled mesh points for the shared C/D metric")
+    ap.add_argument("--obstacle-class", action="append", type=int,
+                    help="Part E obstacle class ID; repeat for each class (default: all)")
+    ap.add_argument("--tsdf-voxel-size", type=float, default=0.04)
+    ap.add_argument("--device", default="cuda")
     ap.add_argument("--recon-threshold", type=float, default=0.05,
                     help="One threshold for C3 and D3, so the splat and "
                          "feed-forward numbers are comparable.")
@@ -41,6 +66,8 @@ def main() -> int:
                     help="Part E: radius (m) of the spherical "
                          "robot, the same for every representation and the GT.")
     args = ap.parse_args()
+    if args.gt_samples < 1:
+        ap.error("--gt-samples must be positive")
 
     if not args.data.exists():
         print(f"error: {args.data} does not exist. Run fetch_data.py. Note the "
@@ -50,15 +77,24 @@ def main() -> int:
 
     args.out.mkdir(parents=True, exist_ok=True)
     manifest = RunManifest(run_name="lab1", seed=args.seed)
+    manifest.add_param("data", str(args.data.resolve()))
     manifest.add_param("recon_threshold_m", args.recon_threshold)
+    manifest.add_param("gt_samples", args.gt_samples)
     manifest.add_param("robot_radius_m", args.robot_radius)
 
     table = report.lab1_summary_table()
+    table.notes = ("Fidelity is validation mIoU for segmentation and geometric F-score "
+                   "for 3DGS/VGGT. Compare only rows using the same fidelity metric. "
+                   "Task metric is collision classification accuracy.")
     parts = PARTS if args.part == "all" else [args.part]
     completed, failed = [], []
 
     for part in parts:
         print(f"\n=== Part {part.upper()} " + "=" * 50)
+        if part == "e" and failed:
+            print("  skipped because a prerequisite part failed in this run")
+            failed.append(part)
+            continue
         try:
             _run_part(part, args, manifest, table)
             completed.append(part)
@@ -75,36 +111,225 @@ def main() -> int:
     report.write_report_bundle(args.out, [table])
     print("\n" + "=" * 62)
     print(f"completed: {completed or 'none'}   outstanding: {failed or 'none'}")
-    print("\nReminder: three pipelines and a PSNR table is the failure mode this "
-          "lab is built around. Part E is 40 points and it asks a different "
-          "question than Parts B-D do.")
-    return 0
+    return int(bool(failed))
 
 
 def _run_part(part, args, manifest, table) -> None:
+    import torch
+    from dataclasses import asdict
+
+    import dataset
+    import downstream
+    import feedforward
+    import segmentation
+    import splatting
+    from rob498.io3d import write_json, write_ply_points
+
+    def save_json(name, values):
+        def plain(value):
+            if isinstance(value, np.generic):
+                return plain(value.item())
+            if isinstance(value, float) and not np.isfinite(value):
+                return None
+            if isinstance(value, np.ndarray):
+                return plain(value.tolist())
+            if isinstance(value, dict):
+                return {key: plain(item) for key, item in value.items()}
+            if isinstance(value, (list, tuple)):
+                return [plain(item) for item in value]
+            return value
+        write_json(args.out / f"{name}.json", plain(values))
+
+    def plot_tradeoff(name, x, x_label, y1, y1_label, y2, y2_label):
+        from matplotlib.backends.backend_agg import FigureCanvasAgg
+        from matplotlib.figure import Figure
+
+        figure = Figure(figsize=(7, 3), layout="constrained")
+        FigureCanvasAgg(figure)
+        axes = figure.subplots(1, 2)
+        for axis, y, label in zip(axes, (y1, y2), (y1_label, y2_label), strict=True):
+            axis.plot(x, y, marker="o")
+            axis.set(xlabel=x_label, ylabel=label)
+            axis.grid(alpha=0.3)
+        figure.savefig(args.out / f"{name}.png", dpi=150)
+
+    torch.manual_seed(args.seed)
     if part == "b":
-        import segmentation  # noqa: F401
-        raise NotImplementedError(
-            "Part B: build_model, train, evaluate, voxel_size_ablation. Report "
-            "both fine-tuned and zero-shot numbers if you started from weights.")
+        from collections.abc import Sequence
+
+        class FileSceneSequence(Sequence):
+            def __init__(self, paths):
+                self.paths = paths
+
+            def __len__(self):
+                return len(self.paths)
+
+            def __getitem__(self, index):
+                return dataset.load_seg_scene(self.paths[index])
+
+        classes = dataset.load_class_names(args.data)
+        train = FileSceneSequence(dataset.segmentation_paths(args.data, "train"))
+        val = FileSceneSequence(dataset.segmentation_paths(args.data, "val"))
+        train_ids = {path.stem for path in train.paths}
+        val_ids = {path.stem for path in val.paths}
+        if train_ids & val_ids:
+            raise ValueError("segmentation train/val scene IDs overlap")
+        models, histories = {}, {}
+        start = time.perf_counter()
+        for size in (0.02, 0.05, 0.10):
+            model = segmentation.build_model(num_classes=len(classes)).to(args.device)
+            models[size], histories[str(size)] = segmentation.train(
+                model, train, val, epochs=args.epochs, voxel_size=size, seed=args.seed)
+        build_time = time.perf_counter() - start
+        rows = segmentation.voxel_size_ablation(models, val)
+        obstacle = args.obstacle_class if args.obstacle_class is not None else list(range(len(classes)))
+        if any(i < 0 or i >= len(classes) for i in obstacle):
+            raise ValueError("obstacle class is outside the dataset class list")
+        for row in rows:
+            iou = np.asarray(row["per_class_iou"])[obstacle]
+            row["obstacle_miou"] = float(np.nanmean(iou)) if np.isfinite(iou).any() else None
+        torch.save(models[0.05].state_dict(), args.out / "segmentation.pt")
+        save_json("segmentation", dict(classes=classes, train=sorted(train_ids),
+                                       val=sorted(val_ids), epochs=histories, ablation=rows,
+                                       obstacle_classes=obstacle, build_time_s=build_time,
+                                       voxel_size_m=0.05, seed=args.seed))
+        plot_tradeoff("segmentation_ablation", [row["voxel_size_m"] * 100 for row in rows],
+                      "Voxel size (cm)", [row["miou"] for row in rows], "Validation mIoU",
+                      [row["latency_ms"] for row in rows], "Inference (ms/scene)")
+        table.rows[0][1:4] = [rows[1]["miou"], None, build_time]
+        return
+
+    scene = dataset.load_eval_scene(args.data)
+    scene_digest = eval_scene_digest(scene)
+    manifest.add_param("eval_data", str(scene.root.resolve()))
+    manifest.add_param("train_views", len(scene.train))
+    manifest.add_param("test_views", len(scene.test))
     if part == "c":
-        import splatting  # noqa: F401
-        raise NotImplementedError(
-            "Part C: fit_splats on held-out views, extract_surface, "
-            "evaluate_geometry at --recon-threshold.")
+        xyz, rgb = scene.fused_points()
+        model = splatting.fit_splats(scene.images(scene.train), scene.poses(scene.train), scene.K,
+                                    args.splat_iterations, initial_points=xyz,
+                                    initial_colors=rgb, device=args.device, seed=args.seed)
+        surface = splatting.extract_surface(model)
+        geometry = splatting.evaluate_geometry(surface, scene.gt_points(n=args.gt_samples, seed=args.seed),
+                                               args.recon_threshold)
+        scores = splatting.score_held_out(model, scene, args.device)
+        np.savez_compressed(args.out / "splats.npz", **asdict(model))
+        write_ply_points(args.out / "splat_surface.ply", surface)
+        np.savez_compressed(args.out / "splat_errors.npz", points=surface,
+                            distance_m=geometry.dist_pred_to_gt)
+        save_json("splats", dict(**model.summary(), **scores, geometry=geometry.summary(),
+                                 train_views=scene.train, test_views=scene.test,
+                                 iterations=args.splat_iterations,
+                                 eval_root=str(scene.root.resolve()),
+                                 scene_digest=scene_digest,
+                                 gt_samples=args.gt_samples, gt_seed=args.seed))
+        table.rows[1][1:4] = [geometry.f_score, model.memory_mb(), model.fit_time_s]
+        return
     if part == "d":
-        import feedforward  # noqa: F401
-        raise NotImplementedError(
-            "Part D: run_vggt with NO poses and NO intrinsics, "
-            "align_to_ground_truth, evaluate_geometry with its sim3.")
+        if min(args.vggt_views) < 3 or max(args.vggt_views) > len(scene.train):
+            raise ValueError("--vggt-views counts require 3 to len(train) views")
+        import os
+        from vggt.models.vggt import VGGT
+
+        weights = os.environ.get("VGGT_WEIGHTS")
+        if weights:
+            model = VGGT()
+            model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+        else:
+            model = VGGT.from_pretrained("facebook/VGGT-1B")
+        model.to(args.device).eval()
+        order = np.random.default_rng(args.seed).permutation(len(scene.train))
+        rows = []
+        gt = scene.gt_points(n=args.gt_samples, seed=args.seed)
+        for count in sorted(set(args.vggt_views)):
+            ids = [scene.train[i] for i in sorted(order[:count])]
+            result = feedforward.run_vggt(scene.image_paths(ids), view_ids=ids,
+                                          device=args.device, model=model)
+            alignment = feedforward.align_to_ground_truth(result.poses, scene.poses(ids))
+            sim3 = alignment.pop("sim3")
+            geometry = feedforward.evaluate_geometry(result, gt, args.recon_threshold, sim3)
+            rows.append(dict(**result.summary(), alignment=alignment, geometry=geometry.summary(),
+                             view_ids=ids, sim3=sim3))
+        data = asdict(result)
+        np.savez_compressed(args.out / "vggt.npz", **data, sim3=sim3)
+        aligned = feedforward.apply_sim3(sim3, result.points)
+        write_ply_points(args.out / "vggt_aligned.ply", aligned)
+        np.savez_compressed(args.out / "vggt_errors.npz", points=aligned,
+                            distance_m=geometry.dist_pred_to_gt)
+        for row in rows:
+            row["eval_root"] = str(scene.root.resolve())
+            row["scene_digest"] = scene_digest
+            row["gt_samples"] = args.gt_samples
+            row["gt_seed"] = args.seed
+        save_json("vggt", rows)
+        plot_tradeoff("vggt_scaling", [row["n_views"] for row in rows], "Input views",
+                      [row["wall_clock_s"] for row in rows], "Forward time (s)",
+                      [row["peak_gpu_mb"] for row in rows], "Peak GPU allocation (MiB)")
+        table.rows[2][1:4] = [geometry.f_score, result.memory_mb(), result.wall_clock_s]
+        return
     if part == "e":
-        import downstream  # noqa: F401
-        raise NotImplementedError(
-            "Part E: implement SegmentationOccupancy, SplatOccupancy, "
-            "FeedForwardOccupancy and the TSDFOccupancy baseline, "
-            "label_ground_truth_occupancy on sample_task_configurations, then evaluate_representations -- "
-            "which holds the query procedure fixed, as E2 requires. Finish with "
-            "find_ranking_flip and explain the mechanism.")
+        import json
+
+        seg_meta = json.loads((args.out / "segmentation.json").read_text())
+        splat_meta = json.loads((args.out / "splats.json").read_text())
+        vggt_meta = json.loads((args.out / "vggt.json").read_text())[-1]
+        if any((meta["scene_digest"] != scene_digest if "scene_digest" in meta
+                else meta["eval_root"] != str(scene.root.resolve())) or
+               meta.get("gt_samples", 200_000) != args.gt_samples or
+               meta.get("gt_seed", args.seed) != args.seed or
+               meta["geometry"]["threshold_m"] != args.recon_threshold
+               for meta in (splat_meta, vggt_meta)):
+            raise ValueError("Part E requires Parts C/D outputs for the same scene and threshold")
+        with np.load(args.out / "splats.npz", allow_pickle=False) as saved:
+            fields = dict(saved)
+            for key in ("fit_time_s", "peak_gpu_mb"):
+                fields[key] = float(fields[key])
+            splats = splatting.SplatModel(**fields)
+        with np.load(args.out / "vggt.npz", allow_pickle=False) as saved:
+            result = feedforward.FeedForwardResult(**{key: saved[key] for key in saved if key != "sim3"})
+            sim3 = saved["sim3"]
+        classes = dataset.load_class_names(args.data)
+        if classes != seg_meta["classes"]:
+            raise ValueError("Part E class list differs from the segmentation checkpoint")
+        model = segmentation.build_model(num_classes=len(classes)).to(args.device)
+        model.load_state_dict(torch.load(args.out / "segmentation.pt", map_location=args.device,
+                                         weights_only=True))
+        model.eval()
+        xyz, _ = scene.fused_points()
+        obstacle = args.obstacle_class if args.obstacle_class is not None else seg_meta["obstacle_classes"]
+        if any(i < 0 or i >= len(classes) for i in obstacle):
+            raise ValueError("obstacle class is outside the dataset class list")
+        with torch.inference_mode():
+            labels = segmentation.predict_labels(model, xyz, 0.05).cpu().numpy()
+        radius = args.robot_radius
+        start = time.perf_counter()
+        tsdf = downstream.TSDFOccupancy([scene.depth(view) for view in scene.train],
+                                        scene.poses(scene.train), scene.K,
+                                        voxel_size_m=args.tsdf_voxel_size, robot_radius_m=radius)
+        tsdf_s = time.perf_counter() - start
+        queries = [downstream.SegmentationOccupancy(xyz, labels, obstacle, radius),
+                   downstream.SplatOccupancy(splats, radius),
+                   downstream.FeedForwardOccupancy(result, sim3, radius), tsdf]
+        points = downstream.sample_task_configurations(scene, n=2000, seed=args.seed,
+                                                       robot_radius_m=radius)
+        gt = downstream.label_ground_truth_occupancy(points, *scene.gt_mesh(), robot_radius_m=radius)
+        stats = downstream.evaluate_representations(queries, points, gt)
+        fidelity = {"3dgs": splat_meta["geometry"]["f_score"],
+                    "vggt": vggt_meta["geometry"]["f_score"]}
+        flips = downstream.find_ranking_flip(
+            fidelity, {key: row["false_negative_rate"] for key, row in stats.items()},
+            higher_is_better_task=False)
+        rows = zip(queries, [seg_meta["ablation"][1]["miou"], *fidelity.values(), None],
+                   [seg_meta["build_time_s"], splats.fit_time_s, result.wall_clock_s, tsdf_s],
+                   strict=True)
+        for index, (query, score, seconds) in enumerate(rows):
+            row = stats[query.name]
+            table.rows[index][1:] = [score, row["memory_mb"], float(seconds),
+                                     row["query_latency_ms"], row["accuracy"],
+                                     row["false_negative_rate"]]
+        save_json("occupancy", dict(radius_m=radius, seed=args.seed, n_queries=len(points),
+                                   obstacle_classes=obstacle, tsdf_voxel_size_m=args.tsdf_voxel_size,
+                                   representations=stats, lower_fn_rate_ranking_flips=flips))
 
 
 if __name__ == "__main__":

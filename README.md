@@ -1,7 +1,44 @@
 # ROB 498/599 — 3D Robot Perception: lab starter code
 
-Starter code for the lab. Clone it, make the environment, and start filling in
-the stubs.
+Create the lab environment, then run the tests and experiments from this fork.
+
+## Lab 1 implementation and offline verification
+
+This fork includes implementations and a runner for parts B–E. The course
+dataset is still needed for official metrics. In the course environment, run
+`python -m pytest rob498/tests lab1/tests -q` for the synthetic contracts.
+
+Once the course data is staged in the layout described in `lab1/dataset.py`,
+run the following on an allocated GPU node:
+
+```bash
+python lab1/run_lab1.py --data /path/to/lab1 --out results/lab1 --part all
+```
+
+- B trains three sparse U-Nets (2, 5 and 10 cm) from scratch on centered XYZ and
+  restores the highest validation mIoU checkpoint at each size. Report the
+  scene split and chosen obstacle class IDs. Use repeated
+  `--obstacle-class ID` flags to measure a task-specific subset.
+- C optimizes a fixed-budget set of Gaussians initialized from training RGB-D,
+  with degree-zero colour and an L1 image loss. Held-out views are scored using
+  PSNR, SSIM and LPIPS. Geometry samples the two longest local axes after
+  floater filtering and rejects needles with longest/middle scale ratio > 12.
+- D runs VGGT on RGB at four nested view counts. The largest reconstruction is
+  aligned to the scene by one Sim(3) and passed to E. The timed quantity is the
+  synchronized forward pass, with model loading and preprocessing excluded.
+- E uses 2,000 observed queries and unsigned point-to-triangle distance for
+  ground truth. The dense TSDF uses sensor depth and treats unknown space as
+  free by default. Nearest-neighbour and Gaussian memory figures include
+  resident arrays and KD-tree indices, excluding native tree-node overhead.
+
+The runner writes per-part JSON, checkpoint/geometry artifacts, a run manifest
+and the comparison table. Keep B/C/D outputs together for a later `--part e`
+run. Use fresh output directories for changes to the scene or split. The
+`*_errors.npz` files retain predicted points and their distances to the
+reference, for qualitative error inspection.
+
+AI assistance was used to implement the runner and parts B–E. Official
+experiment results and conclusions still need to be measured and documented.
 
 ```bash
 git clone https://github.com/bucherb/rob-3d-perception-lab.git && cd rob-3d-perception-lab
@@ -11,15 +48,15 @@ python scripts/check_env.py            # on a GPU node: python scripts/check_env
 pytest rob498/tests lab1/tests -v
 ```
 
-## What this is, and what it deliberately is not
+## What the upstream starter provides
 
 **Provided:** the shared `rob498/` package — SE(3) conventions, evaluation
 metrics, file I/O in the exact deliverable formats, and the summary-table
 builders. Plus, in `lab1/`, the plumbing around the algorithms: data
 structures, the runner CLI, and helpers that are not the thing being assessed.
 
-**Not provided:** the algorithms. Every function you are graded on raises
-`NotImplementedError` with its part number and point value in the docstring.
+The upstream starter leaves the assessed algorithms to the student. The
+implementations in this fork follow the same public interfaces.
 
 The split follows the course policy: *you may not import a library that
 implements the core algorithm you were asked to write.* So the TSDF baseline in
@@ -64,10 +101,9 @@ lab1/  dataset.py (provided loader)
 
 `lab1/tests/test_contracts.py` checks your code against the conventions. Run it early and often.
 
-## What you implement
+## Lab interfaces
 
-Every function below raises `NotImplementedError` until you write it. Its
-docstring gives the part, the points, and what it must return. The handout's
+Each function's docstring gives the part, the points, and what it must return. The handout's
 point values are per part, and a part's report questions are graded alongside
 its code.
 
@@ -87,10 +123,7 @@ its code.
 | E3 (10) | `lab1/downstream.py` | nothing new; explain the mechanism | `find_ranking_flip` |
 | E4 (4) | report only | | |
 
-You also wire the parts together in `_run_part` in `lab1/run_lab1.py`, which
-raises `NotImplementedError` with a list of what each part calls. That is
-plumbing and earns no points on its own, but it is how you produce the
-numbers in your report:
+The runner wires the parts together in `_run_part` in `lab1/run_lab1.py`.
 
 ```bash
 python lab1/run_lab1.py --data data/lab1 --out results/ --part b   # or c, d, e, all

@@ -145,7 +145,107 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
     if the fit ever saw those views, every number in your report is optimistic
     and the comparison against the other two representations is void.
     """
-    raise NotImplementedError("Lab 1 C1: fit the 3DGS model")
+    import time
+
+    import torch
+    from gsplat import rasterization
+    from scipy.spatial import cKDTree
+
+    device = torch.device(kwargs.pop("device", "cuda"))
+    initial_points = np.asarray(kwargs.pop("initial_points", None))
+    initial_colors = kwargs.pop("initial_colors", None)
+    max_gaussians = kwargs.pop("max_gaussians", 50_000)
+    rng = np.random.default_rng(kwargs.pop("seed", 0))
+    if kwargs or n_iterations < 1 or max_gaussians < 1:
+        raise ValueError(f"invalid fit options: {sorted(kwargs)}")
+    if initial_points.ndim != 2 or initial_points.shape[1] != 3 or not len(initial_points):
+        raise ValueError("initial_points must be a nonempty (N, 3) training-view cloud")
+    indices = rng.choice(len(initial_points), min(len(initial_points), max_gaussians),
+                         replace=False)
+    xyz = initial_points[indices]
+    if len(xyz) > 1:
+        scale = cKDTree(xyz).query(xyz, k=2)[0][:, 1].clip(0.003, 0.10)
+    else:
+        scale = np.full(1, 0.01)
+    rgb = np.full_like(xyz, 0.5, dtype=float)
+    if initial_colors is not None:
+        colors = np.asarray(initial_colors)
+        rgb = colors[indices].astype(float) / (255 if colors.dtype == np.uint8 else 1)
+    if device.type != "cuda":
+        raise ValueError("gsplat fitting requires CUDA")
+    torch.cuda.synchronize(device)
+    torch.cuda.reset_peak_memory_stats(device)
+    started = time.perf_counter()
+    target = np.asarray(images, dtype=np.float32)
+    views, height, width, _ = target.shape
+    K = torch.as_tensor(intrinsics, device=device, dtype=torch.float32)[None]
+    matrices = torch.as_tensor(np.linalg.inv(poses), device=device, dtype=torch.float32)
+
+    def parameter(value):
+        return torch.nn.Parameter(torch.tensor(value, device=device, dtype=torch.float32))
+
+    means = parameter(xyz)
+    scales = parameter(np.log(np.repeat(scale[:, None], 3, axis=1)))
+    rotations = parameter(np.tile([1, 0, 0, 0], (len(xyz), 1)))
+    opacity = parameter(np.full(len(xyz), -1.4))
+    colors = parameter(np.log(rgb.clip(0.01, 0.99) / (1 - rgb.clip(0.01, 0.99))))
+    optimizer = torch.optim.Adam([
+        {"params": [means], "lr": 0.00016},
+        {"params": [scales, rotations], "lr": 0.005},
+        {"params": [opacity, colors], "lr": 0.01},
+    ])
+    for _ in range(n_iterations):
+        view = int(rng.integers(views))
+        pred, _, _ = rasterization(means, torch.nn.functional.normalize(rotations, dim=1),
+                                    scales.exp(), opacity.sigmoid(), colors.sigmoid(),
+                                    matrices[view:view+1], K, width, height, packed=True)
+        truth = torch.as_tensor(target[view], device=device)
+        optimizer.zero_grad(set_to_none=True)
+        (pred[0] - truth).abs().mean().backward()
+        optimizer.step()
+        with torch.no_grad():
+            scales.clamp_(min=np.log(0.001), max=np.log(0.5))
+    torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - started
+    peak = torch.cuda.max_memory_allocated(device) / 1024 ** 2
+    with torch.no_grad():
+        sh0 = (colors.sigmoid() - 0.5) / 0.28209479177387814
+        return SplatModel(means.cpu().numpy(), scales.exp().cpu().numpy(),
+                          torch.nn.functional.normalize(rotations, dim=1).roll(-1, 1).cpu().numpy(),
+                          opacity.sigmoid().cpu().numpy(), sh0[:, None].cpu().numpy(), elapsed, peak)
+
+
+def score_held_out(model, scene, device="cuda"):
+    """Render test views and aggregate PSNR, SSIM and LPIPS per image."""
+    import lpips
+    import torch
+    from gsplat import rasterization
+    from skimage.metrics import structural_similarity
+
+    if not scene.test:
+        raise ValueError("evaluation scene has no held-out views")
+    model.validate()
+    def tensor(value):
+        return torch.as_tensor(value, device=device, dtype=torch.float32)
+
+    means, rotations, scales, opacity, sh = map(
+        tensor, (model.means, model.rotations, model.scales, model.opacities, model.sh_coeffs))
+    colors = (0.5 + 0.28209479177387814 * sh[:, 0]).clamp(0, 1)
+    metric = lpips.LPIPS(net="alex").eval().to(device)
+    rows = []
+    with torch.inference_mode():
+        for view in scene.test:
+            truth = scene.image(view)
+            pred, _, _ = rasterization(means, rotations.roll(1, 1), scales, opacity, colors,
+                                        tensor(np.linalg.inv(scene.pose(view)))[None],
+                                        tensor(scene.K)[None], scene.width, scene.height)
+            image = pred[0].clamp(0, 1)
+            rgb = image.cpu().numpy()
+            perceptual = metric(image.permute(2, 0, 1)[None],
+                                tensor(truth).permute(2, 0, 1)[None], normalize=True)
+            rows.append((psnr(rgb, truth), structural_similarity(
+                rgb, truth, channel_axis=2, data_range=1), perceptual.item()))
+    return dict(zip(("psnr_db", "ssim", "lpips"), np.mean(rows, axis=0), strict=True))
 
 
 def extract_surface(model: SplatModel, method: str = "opacity_threshold", **kwargs):
@@ -161,7 +261,25 @@ def extract_surface(model: SplatModel, method: str = "opacity_threshold", **kwar
     Whatever rule you adopt, state it as a predicate on the scales and show what
     it removes.
     """
-    raise NotImplementedError("Lab 1 C2: extract a surface from the splat model")
+    from scipy.spatial.transform import Rotation
+
+    if method != "opacity_threshold":
+        raise ValueError(f"unknown surface extraction method: {method}")
+    max_elongation = kwargs.pop("max_elongation", 12.0)
+    keep = filter_floaters(model, **kwargs)
+    axes = np.argsort(model.scales, axis=1)
+    ordered = np.take_along_axis(model.scales, axes, axis=1)
+    # Reject needle-like splats. Keep flat discs and sample their tangent plane.
+    keep &= ordered[:, 2] <= max_elongation * ordered[:, 1]
+    if not keep.any():
+        return np.empty((0, 3))
+    rotations = Rotation.from_quat(model.rotations[keep]).as_matrix()
+    tangent_axes = np.take_along_axis(rotations, axes[keep, None, 1:], axis=2)
+    angles = np.arange(8) * np.pi / 4
+    unit_circle = np.stack([np.cos(angles), np.sin(angles)], axis=-1)
+    offsets = ordered[keep, None, 1:] * unit_circle
+    ring = model.means[keep, None, :] + offsets @ tangent_axes.transpose(0, 2, 1)
+    return np.concatenate([model.means[keep], ring.reshape(-1, 3)])
 
 
 def evaluate_geometry(surface_points: np.ndarray, gt_mesh_points: np.ndarray,
@@ -179,4 +297,6 @@ def evaluate_geometry(surface_points: np.ndarray, gt_mesh_points: np.ndarray,
     rewarded for reproducing appearance from the training viewpoints and is
     indifferent to where the geometry actually sits along the ray.
     """
-    raise NotImplementedError("Lab 1 C3: evaluate the extracted geometry")
+    from rob498.metrics import accuracy_completeness
+
+    return accuracy_completeness(surface_points, gt_mesh_points, threshold)

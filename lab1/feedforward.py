@@ -116,7 +116,71 @@ def run_vggt(images, n_views: int | None = None, **kwargs) -> FeedForwardResult:
     which the model stops fitting in memory is a deployment fact about the
     method, not an incidental detail of your GPU.
     """
-    raise NotImplementedError("Lab 1 D1: run the feed-forward reconstruction")
+    import os
+    import time
+    from pathlib import Path
+
+    import torch
+    import torch.nn.functional as F
+    from vggt.models.vggt import VGGT
+    from vggt.utils.load_fn import load_and_preprocess_images
+    from vggt.utils.pose_enc import pose_encoding_to_extri_intri
+
+    count = len(images) if n_views is None else n_views
+    if not 1 <= count <= len(images):
+        raise ValueError("n_views must be between 1 and the number of images")
+    ids = kwargs.pop("view_ids", list(range(len(images))))
+    if len(ids) != len(images):
+        raise ValueError("view_ids must match images")
+    device = torch.device(kwargs.pop("device", "cuda"))
+    model = kwargs.pop("model", None)
+    weights = kwargs.pop("weights", os.environ.get("VGGT_WEIGHTS"))
+    stride = kwargs.pop("point_stride", 4)
+    if stride < 1 or kwargs:
+        raise ValueError(f"invalid VGGT options: stride={stride}, {sorted(kwargs)}")
+    if isinstance(images[0], (str, Path)):
+        batch = load_and_preprocess_images([str(p) for p in images[:count]])
+    else:
+        array = np.asarray(images[:count])
+        batch = torch.as_tensor(array, dtype=torch.float32).permute(0, 3, 1, 2)
+        if array.dtype == np.uint8:
+            batch = batch / 255
+        height, width = batch.shape[-2:]
+        scale = 518 / max(height, width)
+        shape = tuple(max(14, round(dim * scale / 14) * 14) for dim in (height, width))
+        batch = F.interpolate(batch, size=shape, mode="bilinear", align_corners=False,
+                              antialias=True)
+    if model is None:
+        if weights:
+            model = VGGT()
+            model.load_state_dict(torch.load(weights, map_location="cpu", weights_only=True))
+        else:
+            model = VGGT.from_pretrained("facebook/VGGT-1B")
+    model = model.to(device).eval()
+    batch = batch.to(device)
+    cuda = device.type == "cuda"
+    if cuda:
+        torch.cuda.synchronize(device)
+        torch.cuda.reset_peak_memory_stats(device)
+    start = time.perf_counter()
+    with torch.inference_mode(), torch.autocast(device.type, dtype=torch.bfloat16,
+                                              enabled=cuda and torch.cuda.is_bf16_supported()):
+        pred = model(batch)
+    if cuda:
+        torch.cuda.synchronize(device)
+    elapsed = time.perf_counter() - start
+    peak = torch.cuda.max_memory_allocated(device) / 1024 ** 2 if cuda else float("nan")
+    with torch.inference_mode():
+        extrinsics, intrinsics = pose_encoding_to_extri_intri(pred["pose_enc"], batch.shape[-2:])
+        extrinsics = extrinsics[0].float().cpu().numpy()
+        intrinsics = intrinsics[0].float().cpu().numpy()
+        points = pred["world_points"][0, :, ::stride, ::stride].float().cpu().numpy().reshape(-1, 3)
+        confidence = pred["world_points_conf"][0, :, ::stride, ::stride].float().cpu().numpy().ravel()
+    poses = np.repeat(np.eye(4)[None], count, axis=0)
+    poses[:, :3, :] = extrinsics
+    keep = np.isfinite(points).all(axis=1) & np.isfinite(confidence)
+    return FeedForwardResult(points[keep], np.linalg.inv(poses), intrinsics, count, elapsed,
+                             peak, confidence[keep], list(ids[:count]))
 
 
 def evaluate_geometry(result: FeedForwardResult, gt_mesh_points: np.ndarray,
@@ -137,4 +201,8 @@ def evaluate_geometry(result: FeedForwardResult, gt_mesh_points: np.ndarray,
     A histogram alone does not answer this; you have to look at where the errors
     are.
     """
-    raise NotImplementedError("Lab 1 D3: evaluate the feed-forward geometry")
+    from rob498.metrics import accuracy_completeness
+
+    if sim3 is None:
+        raise ValueError("provide the Sim(3) from align_to_ground_truth")
+    return accuracy_completeness(apply_sim3(sim3, result.points), gt_mesh_points, threshold)

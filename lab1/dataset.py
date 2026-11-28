@@ -103,13 +103,18 @@ def load_seg_scene(path: str | Path) -> SegScene:
     return SegScene(path.stem, coord, color.astype(np.uint8), segment)
 
 
-def load_segmentation_split(data_root: str | Path, split: str) -> list[SegScene]:
-    """All scenes of one split (``"train"`` or ``"val"``), sorted by name."""
+def segmentation_paths(data_root: str | Path, split: str) -> list[Path]:
+    """List labelled scene files for a split, sorted by name."""
     d = Path(data_root) / "segmentation" / split
     files = sorted([*d.glob("*.npz"), *d.glob("*.pth")])
     if not files:
         raise FileNotFoundError(f"no .npz or .pth scenes in {d}")
-    return [load_seg_scene(f) for f in files]
+    return files
+
+
+def load_segmentation_split(data_root: str | Path, split: str) -> list[SegScene]:
+    """All scenes of one split (``"train"`` or ``"val"``), sorted by name."""
+    return [load_seg_scene(f) for f in segmentation_paths(data_root, split)]
 
 
 def load_class_names(data_root: str | Path) -> list[str]:

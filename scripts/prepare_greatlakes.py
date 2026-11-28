@@ -1,0 +1,211 @@
+"""Stage the course ScanNet++ subset in a private directory on Great Lakes."""
+import argparse
+import json
+import re
+import sys
+import zlib
+from pathlib import Path
+
+import numpy as np
+
+sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
+
+from lab1.dataset import GL_TO_CV, load_eval_scene
+
+
+def stage_segmentation(source, target, scene_id, seed, train_count, val_count):
+    rng = np.random.default_rng(seed)
+    scenes = {}
+    for split, count in (("train", train_count), ("val", val_count)):
+        entries = sorted(p for p in (source / split).glob("*.npz") if scene_id not in p.stem)
+        if len(entries) < count:
+            raise ValueError(f"{split}: wanted {count} scenes, found {len(entries)}")
+        entries = [entries[i] for i in sorted(rng.choice(len(entries), count, replace=False))]
+        (target / split).mkdir(parents=True)
+        for path in entries:
+            if not path.is_file():
+                raise FileNotFoundError(path)
+            (target / split / path.name).symlink_to(path)
+        scenes[split] = [path.stem for path in entries]
+    if set(scenes["train"]) & set(scenes["val"]):
+        raise ValueError("segmentation train and validation overlap")
+    (target / "classes.txt").symlink_to(source / "classes.txt")
+    return scenes
+
+
+def frame_index(key):
+    match = re.search(r"(\d+)(?:\.[^./]+)?$", str(key))
+    if match is None:
+        raise ValueError(f"cannot map pose key {key!r} to a video frame")
+    return int(match[1])
+
+
+def load_poses(path):
+    meta = json.loads(path.read_text())
+    K = np.asarray(meta["intrinsic"], dtype=float).reshape(3, 3)
+    aligned = meta.get("aligned_poses", meta.get("aligned_pose"))
+    if aligned is None:
+        raise ValueError("pose metadata has no aligned poses")
+    pairs = aligned.items() if isinstance(aligned, dict) else enumerate(aligned)
+    poses = {}
+    for key, value in pairs:
+        if value is None:
+            continue
+        pose = np.asarray(value, dtype=float).reshape(4, 4)
+        if not np.isfinite(pose).all() or not np.allclose(pose[3], [0, 0, 0, 1]):
+            continue
+        u, singular, vt = np.linalg.svd(pose[:3, :3])
+        if singular.min() < 1e-6 or np.linalg.det(u @ vt) < 0:
+            continue
+        pose[:3, :3] = u @ vt
+        poses[frame_index(key)] = pose
+    return K, poses
+
+
+def depth_frames(path, wanted):
+    """Extract selected iPhone sensor-depth frames, in millimetres."""
+    shape = (192, 256)
+    result = {}
+
+    def metres_to_mm(buffer):
+        values = np.frombuffer(buffer, dtype="<f4").reshape(shape)
+        values = np.where(np.isfinite(values), values, 0)
+        return np.clip(values * 1000, 0, 65535).astype(np.uint16)
+
+    try:
+        raw = zlib.decompress(path.read_bytes(), wbits=-zlib.MAX_WBITS)
+    except zlib.error:
+        raw = None
+    if raw is not None:
+        size = shape[0] * shape[1] * 4
+        if len(raw) % size:
+            raise ValueError("global depth stream has an invalid byte count")
+        return {i: metres_to_mm(raw[i*size:(i+1)*size])
+                for i in wanted if (i+1)*size <= len(raw)}
+    import lz4.block
+
+    with path.open("rb") as stream:
+        for index in range(max(wanted) + 1):
+            header = stream.read(4)
+            if not header:
+                break
+            if len(header) != 4:
+                raise ValueError("truncated depth header")
+            size = int.from_bytes(header, "little")
+            if index not in wanted:
+                stream.seek(size, 1)
+                continue
+            compressed = stream.read(size)
+            if len(compressed) != size:
+                raise ValueError(f"truncated sensor depth frame {index}")
+            try:
+                buffer = lz4.block.decompress(compressed, uncompressed_size=np.prod(shape).item()*2)
+                result[index] = np.frombuffer(buffer, dtype="<u2").reshape(shape)
+            except (lz4.block.LZ4BlockError, ValueError):
+                result[index] = metres_to_mm(zlib.decompress(compressed, wbits=-zlib.MAX_WBITS))
+    return result
+
+
+def stage_eval(source, root, scene_id, stride, max_frames, width):
+    import cv2
+    import open3d as o3d
+    from lab1.downstream import _raycasting_scene
+
+    K, poses = load_poses(source / "iphone" / "pose_intrinsic_imu.json")
+    wanted = sorted(poses)[::stride]
+    if len(wanted) > max_frames:
+        wanted = [wanted[i] for i in np.linspace(0, len(wanted)-1, max_frames).astype(int)]
+    if len(wanted) < 32:
+        raise ValueError("scene needs at least 32 selected frames for the default VGGT sweep")
+    depth = depth_frames(source / "iphone" / "depth.bin", set(wanted))
+    if set(wanted) - depth.keys():
+        raise ValueError("some aligned pose frame indices lack sensor depth")
+    target = root / "eval_scene"
+    for directory in ("images", "depth"):
+        (target / directory).mkdir(parents=True)
+    (target / "mesh.ply").symlink_to(source / "scans" / "mesh_aligned_0.05.ply")
+    capture = cv2.VideoCapture(str(source / "iphone" / "rgb.mkv"))
+    if not capture.isOpened():
+        raise RuntimeError("OpenCV could not open the iPhone RGB video")
+    frames = []
+    try:
+        for index in range(wanted[-1] + 1):
+            if not capture.grab():
+                raise ValueError(f"RGB video ended at frame {index}")
+            if index not in depth:
+                continue
+            ok, rgb = capture.retrieve()
+            if not ok:
+                raise ValueError(f"could not decode RGB frame {index}")
+            raw_height, raw_width = rgb.shape[:2]
+            height = round(raw_height * width / raw_width)
+            name = f"frame_{index:06d}"
+            rgb = cv2.resize(rgb, (width, height), interpolation=cv2.INTER_AREA)
+            z = cv2.resize(depth[index], (width, height), interpolation=cv2.INTER_NEAREST)
+            if not (cv2.imwrite(str(target / "images" / f"{name}.jpg"), rgb)
+                    and cv2.imwrite(str(target / "depth" / f"{name}.png"), z)):
+                raise OSError(f"could not write frame {name}")
+            frames.append(dict(name=name, T_wc=poses[index].tolist()))
+    finally:
+        capture.release()
+    K[0] *= width / raw_width
+    K[1] *= height / raw_height
+    train = [frame["name"] for i, frame in enumerate(frames, 1) if i % 8]
+    test = [frame["name"] for i, frame in enumerate(frames, 1) if i % 8 == 0]
+    metadata = dict(scene_id=scene_id, width=width, height=height, K=K.tolist(),
+                    depth_scale=1000, frames=frames, train=train, test=test)
+    camera_file = target / "cameras.json"
+    camera_file.write_text(json.dumps(metadata))
+    scene = load_eval_scene(root)
+    raycasting = _raycasting_scene(*scene.gt_mesh())
+    sample = train[::max(1, len(train)//5)][:5]
+
+    def alignment_error(axis_change):
+        for name, frame in zip(scene.names, frames, strict=True):
+            scene.T_wc[name] = np.asarray(frame["T_wc"]) @ axis_change
+        xyz, _ = scene.fused_points(sample, stride=12, voxel=None)
+        if len(xyz) < 100:
+            raise ValueError("too few measured LiDAR points to assess alignment")
+        distance = raycasting.compute_distance(o3d.core.Tensor(xyz.astype(np.float32)))
+        return float(np.median(distance.numpy()))
+
+    candidates = [alignment_error(np.eye(4)), alignment_error(GL_TO_CV)]
+    print(f"RGB-D alignment median distances (as-is / axis flip): {candidates}", flush=True)
+    if not np.isfinite(candidates).all() or min(candidates) > 0.15:
+        raise ValueError("RGB-D alignment exceeds 15 cm; inspect the pose and intrinsics conventions")
+    flip = candidates[1] < candidates[0]
+    if flip:
+        for frame in frames:
+            frame["T_wc"] = (np.asarray(frame["T_wc"]) @ GL_TO_CV).tolist()
+    metadata.update(axis_flip=bool(flip), alignment_median_m=min(candidates))
+    camera_file.write_text(json.dumps(metadata, indent=2))
+    return {key: metadata[key] for key in ("scene_id", "train", "test", "axis_flip",
+                                          "alignment_median_m")}
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--shared", type=Path, required=True)
+    parser.add_argument("--out", type=Path, required=True)
+    parser.add_argument("--scene", default="a08dda47a8")
+    parser.add_argument("--seed", type=int, default=0)
+    parser.add_argument("--train-count", type=int, default=200)
+    parser.add_argument("--val-count", type=int, default=16)
+    parser.add_argument("--frame-stride", type=int, default=10)
+    parser.add_argument("--max-frames", type=int, default=80)
+    parser.add_argument("--width", type=int, default=960)
+    args = parser.parse_args()
+    shared, root = args.shared.resolve(strict=True), args.out.resolve()
+    root.mkdir(parents=True)
+    splits = stage_segmentation(shared / "segmentation", root / "segmentation",
+                                args.scene, args.seed, args.train_count, args.val_count)
+    evaluation = stage_eval(shared / "scannet_plus_plus" / "data" / args.scene,
+                            root, args.scene, args.frame_stride, args.max_frames, args.width)
+    (root / "splits.json").write_text(json.dumps(dict(seed=args.seed, segmentation=splits,
+                                                    evaluation=evaluation), indent=2))
+    print(f"Staged {args.train_count}/{args.val_count} scenes and {len(evaluation['train'])}/"
+          f"{len(evaluation['test'])} train/test views at {root}", flush=True)
+
+
+if __name__ == "__main__":
+    main()
