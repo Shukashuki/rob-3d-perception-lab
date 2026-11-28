@@ -13,14 +13,23 @@ sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 from lab1.dataset import GL_TO_CV, load_eval_scene
 
 
-def stage_segmentation(source, target, scene_id, seed, train_count, val_count):
+def stage_segmentation(source, target, scene_id, seed, train_count, val_count,
+                       include=None):
     rng = np.random.default_rng(seed)
     scenes = {}
+    include = {} if include is None else include
     for split, count in (("train", train_count), ("val", val_count)):
-        entries = sorted(p for p in (source / split).glob("*.npz") if scene_id not in p.stem)
-        if len(entries) < count:
-            raise ValueError(f"{split}: wanted {count} scenes, found {len(entries)}")
-        entries = [entries[i] for i in sorted(rng.choice(len(entries), count, replace=False))]
+        available = {p.stem: p for p in sorted((source / split).glob("*.npz"))
+                     if scene_id not in p.stem}
+        required = set(include.get(split, ()))
+        if required - available.keys():
+            raise ValueError(f"{split}: existing scene(s) missing or excluded: "
+                             f"{sorted(required - available.keys())}")
+        if not len(required) <= count <= len(available):
+            raise ValueError(f"{split}: wanted {count}, need {len(required)}, have {len(available)}")
+        remaining = sorted(available.keys() - required)
+        additional = rng.choice(remaining, count - len(required), replace=False)
+        entries = [available[key] for key in sorted(required | set(additional))]
         (target / split).mkdir(parents=True)
         for path in entries:
             if not path.is_file():
@@ -212,11 +221,23 @@ def main():
     parser.add_argument("--frame-stride", type=int, default=10)
     parser.add_argument("--max-frames", type=int, default=80)
     parser.add_argument("--width", type=int, default=960)
+    parser.add_argument("--segmentation-only", action="store_true")
+    parser.add_argument("--include-split", type=Path,
+                        help="previous splits.json whose segmentation scene IDs must be retained")
     args = parser.parse_args()
     shared, root = args.shared.resolve(strict=True), args.out.resolve()
     root.mkdir(parents=True)
+    previous = None
+    if args.include_split:
+        previous = json.loads(args.include_split.read_text())["segmentation"]
     splits = stage_segmentation(shared / "segmentation", root / "segmentation",
-                                args.scene, args.seed, args.train_count, args.val_count)
+                                args.scene, args.seed, args.train_count, args.val_count,
+                                include=previous)
+    if args.segmentation_only:
+        (root / "splits.json").write_text(json.dumps(dict(
+            seed=args.seed, segmentation=splits, excluded_scene=args.scene), indent=2))
+        print(f"Staged {args.train_count}/{args.val_count} segmentation scenes at {root}", flush=True)
+        return
     evaluation = stage_eval(shared / "scannet_plus_plus" / "data" / args.scene,
                             root, args.scene, args.frame_stride, args.max_frames, args.width)
     (root / "splits.json").write_text(json.dumps(dict(seed=args.seed, segmentation=splits,
