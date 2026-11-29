@@ -16,8 +16,12 @@ personal="$course/$USER"
 if [[ $ROB498_STAGE_ONLY == 1 ]]; then
     personal="$HOME"
 fi
+personal="${ROB498_RUN_ROOT:-$personal}"
 test -r "$shared/segmentation/classes.txt"
 test -r "$shared/scannet_plus_plus/data/a08dda47a8/iphone/depth.bin"
+if [[ $ROB498_PILOT == 0 ]]; then
+    test -r "$shared/scannet_plus_plus/metadata/semantic_benchmark/top100.txt"
+fi
 test -d "$personal" && test -w "$personal"
 gpu_time=04:00:00
 run_label=rob498-lab1

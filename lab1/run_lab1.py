@@ -51,8 +51,14 @@ def main() -> int:
     ap.add_argument("--part", choices=[*PARTS, "all"], default="all")
     ap.add_argument("--seed", type=int, default=0)
     ap.add_argument("--epochs", type=int, default=50)
+    ap.add_argument("--seg-patience", type=int)
+    ap.add_argument("--seg-min-epochs", type=int, default=0)
     ap.add_argument("--splat-iterations", type=int, default=30_000)
+    ap.add_argument("--splat-early-stop", action="store_true",
+                    help="select 3DGS checkpoint on a validation subset of training views")
     ap.add_argument("--vggt-views", type=int, nargs="+", default=[4, 8, 16, 24])
+    ap.add_argument("--vggt-warmup", action="store_true",
+                    help="warm up VGGT once per input shape before reporting inference timing")
     ap.add_argument("--gt-samples", type=int, default=200_000,
                     help="number of sampled mesh points for the shared C/D metric")
     ap.add_argument("--obstacle-class", action="append", type=int,
@@ -158,18 +164,20 @@ def _run_part(part, args, manifest, table) -> None:
         from collections.abc import Sequence
 
         class FileSceneSequence(Sequence):
-            def __init__(self, paths):
+            def __init__(self, paths, label_remap):
                 self.paths = paths
+                self.label_remap = label_remap
 
             def __len__(self):
                 return len(self.paths)
 
             def __getitem__(self, index):
-                return dataset.load_seg_scene(self.paths[index])
+                return dataset.load_seg_scene(self.paths[index], self.label_remap)
 
         classes = dataset.load_class_names(args.data)
-        train = FileSceneSequence(dataset.segmentation_paths(args.data, "train"))
-        val = FileSceneSequence(dataset.segmentation_paths(args.data, "val"))
+        label_remap = dataset.load_label_remap(args.data)
+        train = FileSceneSequence(dataset.segmentation_paths(args.data, "train"), label_remap)
+        val = FileSceneSequence(dataset.segmentation_paths(args.data, "val"), label_remap)
         train_ids = {path.stem for path in train.paths}
         val_ids = {path.stem for path in val.paths}
         if train_ids & val_ids:
@@ -177,9 +185,17 @@ def _run_part(part, args, manifest, table) -> None:
         models, histories = {}, {}
         start = time.perf_counter()
         for size in (0.02, 0.05, 0.10):
+            def log_epoch(record):
+                print(f"segmentation {size*100:g} cm: {record}", flush=True)
+
+            print(f"Training segmentation at {size*100:g} cm", flush=True)
             model = segmentation.build_model(num_classes=len(classes)).to(args.device)
             models[size], histories[str(size)] = segmentation.train(
-                model, train, val, epochs=args.epochs, voxel_size=size, seed=args.seed)
+                model, train, val, epochs=args.epochs, voxel_size=size, seed=args.seed,
+                patience=args.seg_patience, min_epochs=args.seg_min_epochs,
+                min_delta=0.0001, on_epoch=log_epoch)
+            filename = "segmentation.pt" if size == 0.05 else f"segmentation_{size*100:g}cm.pt"
+            torch.save(models[size].state_dict(), args.out / filename)
         build_time = time.perf_counter() - start
         rows = segmentation.voxel_size_ablation(models, val)
         obstacle = args.obstacle_class if args.obstacle_class is not None else list(range(len(classes)))
@@ -188,11 +204,13 @@ def _run_part(part, args, manifest, table) -> None:
         for row in rows:
             iou = np.asarray(row["per_class_iou"])[obstacle]
             row["obstacle_miou"] = float(np.nanmean(iou)) if np.isfinite(iou).any() else None
-        torch.save(models[0.05].state_dict(), args.out / "segmentation.pt")
         save_json("segmentation", dict(classes=classes, train=sorted(train_ids),
                                        val=sorted(val_ids), epochs=histories, ablation=rows,
                                        obstacle_classes=obstacle, build_time_s=build_time,
-                                       voxel_size_m=0.05, seed=args.seed))
+                                       voxel_size_m=0.05, seed=args.seed,
+                                       early_stopping=dict(patience=args.seg_patience,
+                                                           min_epochs=args.seg_min_epochs,
+                                                           min_delta=0.0001)))
         plot_tradeoff("segmentation_ablation", [row["voxel_size_m"] * 100 for row in rows],
                       "Voxel size (cm)", [row["miou"] for row in rows], "Validation mIoU",
                       [row["latency_ms"] for row in rows], "Inference (ms/scene)")
@@ -205,10 +223,26 @@ def _run_part(part, args, manifest, table) -> None:
     manifest.add_param("train_views", len(scene.train))
     manifest.add_param("test_views", len(scene.test))
     if part == "c":
-        xyz, rgb = scene.fused_points()
-        model = splatting.fit_splats(scene.images(scene.train), scene.poses(scene.train), scene.K,
+        fit_names = scene.train
+        val_names = []
+        val_history = []
+        fit_options = {}
+        if args.splat_early_stop:
+            val_names = scene.splat_validation or scene.train[3::7]
+            fit_names = [name for name in scene.train if name not in val_names]
+            if not val_names or not fit_names:
+                raise ValueError("need at least four training views for a 3DGS validation split")
+            def log_validation(record):
+                val_history.append(record)
+                print(f"3DGS validation: {record}", flush=True)
+
+            fit_options = dict(validation=(scene.images(val_names), scene.poses(val_names)),
+                               on_validation=log_validation)
+        init_names = scene.splat_initialization or fit_names
+        xyz, rgb = scene.fused_points(init_names)
+        model = splatting.fit_splats(scene.images(fit_names), scene.poses(fit_names), scene.K,
                                     args.splat_iterations, initial_points=xyz,
-                                    initial_colors=rgb, device=args.device, seed=args.seed)
+                                    initial_colors=rgb, device=args.device, seed=args.seed, **fit_options)
         surface = splatting.extract_surface(model)
         geometry = splatting.evaluate_geometry(surface, scene.gt_points(n=args.gt_samples, seed=args.seed),
                                                args.recon_threshold)
@@ -218,8 +252,14 @@ def _run_part(part, args, manifest, table) -> None:
         np.savez_compressed(args.out / "splat_errors.npz", points=surface,
                             distance_m=geometry.dist_pred_to_gt)
         save_json("splats", dict(**model.summary(), **scores, geometry=geometry.summary(),
-                                 train_views=scene.train, test_views=scene.test,
-                                 iterations=args.splat_iterations,
+                                 train_views=fit_names, validation_views=val_names,
+                                 initialization_views=init_names,
+                                 test_views=scene.test, iterations=model.fit_steps,
+                                 best_iteration=model.best_step,
+                                 iteration_cap=args.splat_iterations, validation_history=val_history,
+                                 stop_reason=("validation_plateau" if val_history and
+                                              val_history[-1]["checks_without_improvement"] >= 5
+                                              else "iteration_cap"),
                                  eval_root=str(scene.root.resolve()),
                                  scene_digest=scene_digest,
                                  gt_samples=args.gt_samples, gt_seed=args.seed))
@@ -243,13 +283,17 @@ def _run_part(part, args, manifest, table) -> None:
         gt = scene.gt_points(n=args.gt_samples, seed=args.seed)
         for count in sorted(set(args.vggt_views)):
             ids = [scene.train[i] for i in sorted(order[:count])]
-            result = feedforward.run_vggt(scene.image_paths(ids), view_ids=ids,
+            image_paths = scene.image_paths(ids)
+            if args.vggt_warmup:
+                feedforward.run_vggt(image_paths, view_ids=ids, device=args.device, model=model)
+            result = feedforward.run_vggt(image_paths, view_ids=ids,
                                           device=args.device, model=model)
             alignment = feedforward.align_to_ground_truth(result.poses, scene.poses(ids))
             sim3 = alignment.pop("sim3")
             geometry = feedforward.evaluate_geometry(result, gt, args.recon_threshold, sim3)
             rows.append(dict(**result.summary(), alignment=alignment, geometry=geometry.summary(),
-                             view_ids=ids, sim3=sim3))
+                             view_ids=ids, sim3=sim3, warmup=args.vggt_warmup))
+            print(f"VGGT {count} views: geometry F-score={geometry.f_score:.4f}", flush=True)
         data = asdict(result)
         np.savez_compressed(args.out / "vggt.npz", **data, sim3=sim3)
         aligned = feedforward.apply_sim3(sim3, result.points)

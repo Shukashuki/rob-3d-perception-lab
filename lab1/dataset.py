@@ -8,6 +8,7 @@ Expected layout of the released subset (what ``fetch_data.py`` unpacks)::
     <data>/
       segmentation/                        Part B
         classes.txt                        one class name per line; line i = label i
+        label_remap.npy                    optional raw-label ID to classes.txt ID
         train/<scene>.npz                  coord   (N, 3) float32, metres
         val/<scene>.npz                    color   (N, 3) uint8
                                            segment (N,)  int, negative = ignore
@@ -82,7 +83,7 @@ def _pick(d, keys, what, path):
     raise KeyError(f"{path}: no {what} array; looked for {keys}, found {list(d.keys())}")
 
 
-def load_seg_scene(path: str | Path) -> SegScene:
+def load_seg_scene(path: str | Path, label_remap: np.ndarray | None = None) -> SegScene:
     path = Path(path)
     if path.suffix == ".npz":
         with np.load(path) as z:
@@ -100,6 +101,11 @@ def load_seg_scene(path: str | Path) -> SegScene:
     segment = _pick(d, _LABEL_KEYS, "label", path).astype(np.int64).reshape(-1)
     if not (len(coord) == len(color) == len(segment)):
         raise ValueError(f"{path}: length mismatch {len(coord)}/{len(color)}/{len(segment)}")
+    if label_remap is not None:
+        valid = (segment >= 0) & (segment < len(label_remap))
+        remapped = np.full_like(segment, -100)
+        remapped[valid] = label_remap[segment[valid]]
+        segment = remapped
     return SegScene(path.stem, coord, color.astype(np.uint8), segment)
 
 
@@ -114,7 +120,13 @@ def segmentation_paths(data_root: str | Path, split: str) -> list[Path]:
 
 def load_segmentation_split(data_root: str | Path, split: str) -> list[SegScene]:
     """All scenes of one split (``"train"`` or ``"val"``), sorted by name."""
-    return [load_seg_scene(f) for f in segmentation_paths(data_root, split)]
+    remap = load_label_remap(data_root)
+    return [load_seg_scene(f, remap) for f in segmentation_paths(data_root, split)]
+
+
+def load_label_remap(data_root: str | Path) -> np.ndarray | None:
+    path = Path(data_root) / "segmentation" / "label_remap.npy"
+    return np.load(path, allow_pickle=False) if path.is_file() else None
 
 
 def load_class_names(data_root: str | Path) -> list[str]:
@@ -139,6 +151,8 @@ class EvalScene:
     train: list[str]
     test: list[str]
     _mesh: tuple[np.ndarray, np.ndarray] | None = field(default=None, repr=False)
+    splat_validation: list[str] | None = None
+    splat_initialization: list[str] | None = None
 
     # -- per-view access ---------------------------------------------------- #
     def image_path(self, name: str) -> Path:
@@ -234,9 +248,15 @@ def load_eval_scene(data_root: str | Path) -> EvalScene:
     leak = set(train) & set(test)
     if leak:
         raise ValueError(f"cameras.json lists {sorted(leak)} as both train and test")
+    validation = meta.get("splat_validation")
+    initialization = meta.get("splat_initialization")
+    fit = set(train) - set(validation or ())
+    if set(validation or ()) - set(train) or set(initialization or ()) - fit:
+        raise ValueError("C validation must use training views; initialization must use fit views")
     return EvalScene(root=root, K=K, width=int(meta["width"]), height=int(meta["height"]),
                      depth_scale=float(meta.get("depth_scale", 1000.0)),
-                     names=names, T_wc=T, train=train, test=test)
+                     names=names, T_wc=T, train=train, test=test,
+                     splat_validation=validation, splat_initialization=initialization)
 
 
 def cameras_from_nerfstudio(transforms: dict) -> dict:

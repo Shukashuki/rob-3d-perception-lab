@@ -43,6 +43,8 @@ class SplatModel:
     sh_coeffs: np.ndarray
     fit_time_s: float = float("nan")
     peak_gpu_mb: float = float("nan")
+    fit_steps: int = 0
+    best_step: int = 0
 
     @property
     def n_gaussians(self) -> int:
@@ -156,6 +158,11 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
     initial_colors = kwargs.pop("initial_colors", None)
     max_gaussians = kwargs.pop("max_gaussians", 50_000)
     rng = np.random.default_rng(kwargs.pop("seed", 0))
+    validation = kwargs.pop("validation", None)
+    check_every = kwargs.pop("check_every", 500)
+    patience = kwargs.pop("patience", 5)
+    min_delta_db = kwargs.pop("min_delta_db", 0.02)
+    on_validation = kwargs.pop("on_validation", None)
     if kwargs or n_iterations < 1 or max_gaussians < 1:
         raise ValueError(f"invalid fit options: {sorted(kwargs)}")
     if initial_points.ndim != 2 or initial_points.shape[1] != 3 or not len(initial_points):
@@ -180,6 +187,14 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
     views, height, width, _ = target.shape
     K = torch.as_tensor(intrinsics, device=device, dtype=torch.float32)[None]
     matrices = torch.as_tensor(np.linalg.inv(poses), device=device, dtype=torch.float32)
+    if validation is not None:
+        val_images, val_poses = validation
+        val_images = torch.as_tensor(val_images, device=device, dtype=torch.float32)
+        val_matrices = torch.as_tensor(np.linalg.inv(val_poses), device=device, dtype=torch.float32)
+        if not len(val_images) or len(val_images) != len(val_matrices):
+            raise ValueError("validation needs matching images and poses")
+        if check_every < 1 or patience < 1 or min_delta_db < 0:
+            raise ValueError("invalid splat early stopping settings")
 
     def parameter(value):
         return torch.nn.Parameter(torch.tensor(value, device=device, dtype=torch.float32))
@@ -194,7 +209,10 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
         {"params": [scales, rotations], "lr": 0.005},
         {"params": [opacity, colors], "lr": 0.01},
     ])
-    for _ in range(n_iterations):
+    parameters = (means, scales, rotations, opacity, colors)
+    best_state, best_score, reference = None, -float("inf"), -float("inf")
+    best_step, stale = 0, 0
+    for step in range(1, n_iterations + 1):
         view = int(rng.integers(views))
         pred, _, _ = rasterization(means, torch.nn.functional.normalize(rotations, dim=1),
                                     scales.exp(), opacity.sigmoid(), colors.sigmoid(),
@@ -205,6 +223,36 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
         optimizer.step()
         with torch.no_grad():
             scales.clamp_(min=np.log(0.001), max=np.log(0.5))
+        if validation is not None and (step % check_every == 0 or step == n_iterations):
+            with torch.no_grad():
+                scores = []
+                quats = torch.nn.functional.normalize(rotations, dim=1)
+                for matrix, image in zip(val_matrices, val_images, strict=True):
+                    rendered, _, _ = rasterization(means, quats, scales.exp(), opacity.sigmoid(),
+                                                    colors.sigmoid(), matrix[None], K, width, height,
+                                                    packed=True)
+                    mse = (rendered[0].clamp(0, 1) - image).square().mean()
+                    scores.append(-10 * mse.clamp_min(1e-12).log10())
+                score = torch.stack(scores).mean().item()
+                if not np.isfinite(score):
+                    raise ValueError(f"non-finite validation PSNR at step {step}")
+                if score > best_score:
+                    best_score, best_step = score, step
+                    best_state = [p.detach().clone() for p in parameters]
+            if score > reference + min_delta_db:
+                reference, stale = score, 0
+            else:
+                stale += 1
+            if on_validation is not None:
+                on_validation(dict(step=step, psnr_db=score, checks_without_improvement=stale))
+            if stale >= patience:
+                break
+    if best_state is not None:
+        with torch.no_grad():
+            for param, state in zip(parameters, best_state, strict=True):
+                param.copy_(state)
+    else:
+        best_step = step
     torch.cuda.synchronize(device)
     elapsed = time.perf_counter() - started
     peak = torch.cuda.max_memory_allocated(device) / 1024 ** 2
@@ -212,7 +260,8 @@ def fit_splats(images, poses, intrinsics, n_iterations: int = 30_000, **kwargs) 
         sh0 = (colors.sigmoid() - 0.5) / 0.28209479177387814
         return SplatModel(means.cpu().numpy(), scales.exp().cpu().numpy(),
                           torch.nn.functional.normalize(rotations, dim=1).roll(-1, 1).cpu().numpy(),
-                          opacity.sigmoid().cpu().numpy(), sh0[:, None].cpu().numpy(), elapsed, peak)
+                          opacity.sigmoid().cpu().numpy(), sh0[:, None].cpu().numpy(),
+                          elapsed, peak, step, best_step)
 
 
 def score_held_out(model, scene, device="cuda"):

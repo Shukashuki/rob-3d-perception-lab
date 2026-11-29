@@ -15,6 +15,89 @@ run the following on an allocated GPU node:
 python lab1/run_lab1.py --data /path/to/lab1 --out results/lab1 --part all
 ```
 
+## Lab 1 ScanNet++ experiment
+
+The split seed and training seed are both **0**. Part B uses 135 training
+scenes and 15 validation scenes from the course's preprocessed
+`shared_data/segmentation` split folders. Part C, D, and E share
+`a08dda47a8`, which is excluded from both Part B splits.
+[The fixed split configuration](configs/lab1_split.json) is also read by the
+Great Lakes preparation job. Scene IDs match the course filenames.
+
+<details>
+<summary>Part B scene IDs</summary>
+
+Training
+
+```text
+00dd871005 020312de8d 027cd6ea0f 0452249a1e 04d0dc245b 053a94cf68 068ba2946c
+076c822ecc 07e6f56969 08bbbdcc3d 0a76e06478 0b0bb941b7 0cf2e9402d 0e350246d3
+0f0191b10b 0f3474b837 0fa1fdd47b 108ec0b806 10eda02798 1117299565 12b2b1c6d9
+196876abd7 1c4b893630 2267ee32f3 238b940049 25927bb04c 2f6f83ea1f 3583c4c70f
+3878be46f0 390eda9157 394a542a19 3a520af32a 3aa115e55e 3ce6d36ab5 3f1e1610de
+40b56bf310 4117a4f02c 46638cfd0f 49fe768553 4a1a3a7dc5 4ba22fa7e4 4e2db5058c
+511061232 52599ae063 5654092cc2 58d446b708 58f6a5c5ec 5a269ba6fe 5d152fab1b
+5d902f1593 5ea3e738c3 617dc40bca 623c973c56 646af5e14b 66ba53719a 684d4da1fe
+6d89a7320d 7079b59642 7104910700000 72f527a47c 7739004a45 7b898d2d22 7c0ba828a9
+7d75c00a32 7d8d37ca38 7e7d2e8640 7eac902fd5 7ed0e10b52 80ffca8a48 8254184bfc
+88f265fe25 8b5caf3398 8c3169b088 8d0f714398 8e6ff28354 924b364b9f 927aacd5d1
+934599022f 9471b8d485 98b4ec142f 98cc0b7c9a 9b74afd2d2 9bfbc75700 9d8fcc4215
+a1d9da703c a492fe77aa a4c043ac48 a4f10da05d a56eda3549 a8f7f66985 aaa9c251de
+ab4f373966 ad2d07fd11 adf4ab4a53 aea84db0de b09431c547 b0f057c684 b26e64c4b0
+b37177e6c8 b4b39438f0 bb0ad8a081 bd9305480d be0ed6b33c c026d108e0 c178491bc5
+c29b5e479c c3bc5e82c5 c465f388d1 c4ed7b5ebe c601466b77 c768a82cd0 ca0c580422
+cab239278a cb7785f6ad d110b8f8b0 d240136ce4 d3b7d054c4 d82aaa88dc da1df716a5
+daffc70503 db5293a870 dd636ce603 dd685be466 dfac5b38df e1fb8626c8 e3c1da58dd
+e3e0617f98 e7d7e7799d e93cd5230e eee7eef8e5 f1e01af60a f1efd25854 f847086d15
+fd8560cfd6 fdf7f5cd5d
+```
+
+Validation
+
+```text
+21d970d8de 31a2c91c43 3e8bba0176 7bc286c1b6 a980334473 ac48a9b736 bcd2436daf
+bde1e479ad c49a8c6cff c50d2d1d42 c5439f4607 cc5237fd77 d755b3d9d8 f3d64c30f8
+fb5a96b1a2
+```
+
+</details>
+
+On an authenticated Great Lakes login shell, run:
+
+```bash
+bash scripts/submit_greatlakes.sh
+```
+
+If the class scratch directory lacks space for the environment, run
+`ROB498_RUN_ROOT="$HOME" bash scripts/submit_greatlakes.sh` to place the run
+and its environment in your home directory. The job reads the same shared data.
+
+- **B** uses the class order in the course copy of
+  `scannet_plus_plus/metadata/semantic_benchmark/top100.txt`. Source labels
+  are matched by class name. Classes outside the list and invalid label IDs
+  become `-100` and are ignored in training and scoring. Only XYZ is fed to the
+  sparse U-Net. The job trains 2, 5, and 10 cm models from scratch and restores
+  the highest validation mIoU checkpoint at each voxel size. E uses the
+  5 cm checkpoint and takes obstacle IDs from the current class file.
+- **C/D/E** share a deterministic pool of up to 200 iPhone RGB-D frames
+  at 960×720. The preparation job starts from every tenth posed frame,
+  spreads the added frames across the capture, preserves the 40 pilot frame
+  assignments, and reserves every eighth selected frame that was not a pilot
+  input. The original five held-out views stay in the test set. The job
+  records the final view IDs in `data/splits.json` and `cameras.json`.
+- **C** uses the original 30 initialization-view IDs and the original five
+  early-stopping views. It fits on the remaining non-test views using RGB
+  and camera calibration. **D** receives only RGB and tests nested subsets
+  of 4, 8, 16, 32, and 64 non-test views. **E** uses the shared scene split,
+  with sensor LiDAR depth for TSDF and the segmentation cloud. C, D and E use
+  the aligned mesh as ground truth for their evaluations.
+- The earlier 2,878-label and 40-view results are pilot measurements. The
+  top-100 and dense-view scores must come from a fresh run of this configuration.
+  Because the resolution and test pool also change, the pilot-to-dense score
+  difference includes those changes along with any effect of adding views.
+
+### Model and artifact details
+
 - B trains three sparse U-Nets (2, 5 and 10 cm) from scratch on centered XYZ and
   restores the highest validation mIoU checkpoint at each size. Report the
   scene split and chosen obstacle class IDs. Use repeated

@@ -29,7 +29,8 @@ else
     "$run/env/bin/python" -m pytest -q -p no:cacheprovider
 fi
 py="$env_prefix/bin/python"
-prep_args=()
+prep_args=(--train-count 135 --val-count 15 --top100 --frame-stride 10 --max-frames 200
+    --width 960 --include-split configs/lab1_split.json)
 if [[ ${ROB498_PILOT:-0} == 1 ]]; then
     prep_args=(--train-count 8 --val-count 2 --max-frames 40 --width 384)
 fi

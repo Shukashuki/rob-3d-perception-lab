@@ -156,8 +156,14 @@ def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
     lr = kwargs.pop("lr", 1e-3)
     rng = np.random.default_rng(kwargs.pop("seed", 0))
     max_train_points = kwargs.pop("max_train_points", 32768)
+    patience = kwargs.pop("patience", None)
+    min_delta = kwargs.pop("min_delta", 0.0)
+    min_epochs = kwargs.pop("min_epochs", 0)
+    on_epoch = kwargs.pop("on_epoch", None)
     if max_train_points < 1:
         raise ValueError("max_train_points must be positive")
+    if (patience is not None and patience < 1) or min_delta < 0 or min_epochs < 0:
+        raise ValueError("invalid early stopping settings")
     if kwargs or epochs < 1:
         raise ValueError(f"invalid training options: {sorted(kwargs)}")
     train_scenes = train_loader if isinstance(train_loader, Sequence) else list(train_loader)
@@ -167,6 +173,11 @@ def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
     device = next(model.parameters()).device
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr)
     best_score, best_state = -np.inf, None
+    if patience is not None:
+        best_score = evaluate(model, val_scenes, voxel_size).metrics(model.num_classes)["miou"]
+        best_state = copy.deepcopy(model.state_dict())
+    improvement_reference = best_score
+    stale_epochs = 0
     log = []
     for epoch in range(epochs):
         model.train()
@@ -193,11 +204,23 @@ def train(model, train_loader, val_loader, epochs: int = 50, **kwargs):
         if not losses:
             raise ValueError("no supervised points in training split")
         score = evaluate(model, val_scenes, voxel_size).metrics(model.num_classes)["miou"]
-        log.append(dict(epoch=epoch + 1, loss=float(np.mean(losses)),
-                        train_miou=float(iou_from_confusion(confusion)["miou"]),
-                        val_miou=float(score)))
+        record = dict(epoch=epoch + 1, loss=float(np.mean(losses)),
+                      train_miou=float(iou_from_confusion(confusion)["miou"]),
+                      val_miou=float(score))
         if best_state is None or score > best_score:
             best_score, best_state = score, copy.deepcopy(model.state_dict())
+        if patience is not None:
+            if score > improvement_reference + min_delta:
+                improvement_reference = score
+                stale_epochs = 0
+            else:
+                stale_epochs += 1
+            record["epochs_without_improvement"] = stale_epochs
+        log.append(record)
+        if on_epoch is not None:
+            on_epoch(record)
+        if patience is not None and epoch + 1 >= min_epochs and stale_epochs >= patience:
+            break
     model.load_state_dict(best_state)
     return model, log
 

@@ -14,7 +14,7 @@ from lab1.dataset import GL_TO_CV, load_eval_scene
 
 
 def stage_segmentation(source, target, scene_id, seed, train_count, val_count,
-                       include=None):
+                       include=None, top100=None):
     rng = np.random.default_rng(seed)
     scenes = {}
     include = {} if include is None else include
@@ -38,7 +38,20 @@ def stage_segmentation(source, target, scene_id, seed, train_count, val_count,
         scenes[split] = [path.stem for path in entries]
     if set(scenes["train"]) & set(scenes["val"]):
         raise ValueError("segmentation train and validation overlap")
-    (target / "classes.txt").symlink_to(source / "classes.txt")
+    if top100 is None:
+        (target / "classes.txt").symlink_to(source / "classes.txt")
+    else:
+        classes = [name.strip() for name in top100.read_text().splitlines() if name.strip()]
+        if len(classes) != 100 or len(set(classes)) != 100:
+            raise ValueError(f"{top100}: expected 100 distinct class names")
+        raw = [name.strip() for name in (source / "classes.txt").read_text().splitlines()
+               if name.strip()]
+        index = {name: i for i, name in enumerate(classes)}
+        remap = np.array([index.get(name, -100) for name in raw], dtype=np.int64)
+        if not np.any(remap >= 0):
+            raise ValueError(f"{top100}: no names match the course class list")
+        (target / "classes.txt").write_text("\n".join(classes) + "\n")
+        np.save(target / "label_remap.npy", remap, allow_pickle=False)
     return scenes
 
 
@@ -125,20 +138,41 @@ def depth_frames(path, wanted):
     return result
 
 
-def stage_eval(source, root, scene_id, stride, max_frames, width):
+def choose_eval_frames(pose_ids, stride, max_frames, reference):
+    """Subsample the capture while preserving all pilot view assignments."""
+    known = set(pose_ids)
+    if stride < 1 or max_frames < 32:
+        raise ValueError("frame stride must be positive and the cap at least 32")
+    pilot_train = {frame_index(name) for name in reference.get("train", ())}
+    pilot_test = {frame_index(name) for name in reference.get("test", ())}
+    fixed = pilot_train | pilot_test
+    if pilot_train & pilot_test or fixed - known or len(fixed) > max_frames:
+        raise ValueError("reference frames overlap, lack poses, or exceed the frame cap")
+    candidates = [i for i in sorted(known)[::stride] if i not in fixed]
+    slots = max_frames - len(fixed)
+    if len(candidates) > slots:
+        candidates = [candidates[i] for i in
+                      np.linspace(0, len(candidates) - 1, slots, dtype=int)]
+    wanted = sorted(fixed | set(candidates))
+    if len(wanted) < 32:
+        raise ValueError("scene needs at least 32 selected frames")
+    test = pilot_test | (set(wanted[7::8]) - pilot_train)
+    return wanted, test
+
+
+def stage_eval(source, root, scene_id, stride, max_frames, width, reference=None):
     import cv2
     import open3d as o3d
     from lab1.downstream import _raycasting_scene
 
     intrinsics, poses = load_poses(source / "iphone" / "pose_intrinsic_imu.json")
-    wanted = sorted(poses)[::stride]
-    if len(wanted) > max_frames:
-        wanted = [wanted[i] for i in np.linspace(0, len(wanted)-1, max_frames).astype(int)]
-    if len(wanted) < 32:
-        raise ValueError("scene needs at least 32 selected frames for the default VGGT sweep")
+    reference = reference or {}
+    if reference.get("scene_id", scene_id) != scene_id:
+        raise ValueError("reference evaluation split is for a different scene")
+    wanted, test_ids = choose_eval_frames(poses, stride, max_frames, reference)
     # Use a shared pinhole camera derived from training views. Reproject each
     # frame onto it so per-frame ARKit calibration stays consistent with RGB-D.
-    reference_K = np.median([intrinsics[i] for j, i in enumerate(wanted, 1) if j % 8], axis=0)
+    reference_K = np.median([intrinsics[i] for i in wanted if i not in test_ids], axis=0)
     depth = depth_frames(source / "iphone" / "depth.bin", set(wanted))
     if set(wanted) - depth.keys():
         raise ValueError("some aligned pose frame indices lack sensor depth")
@@ -177,10 +211,15 @@ def stage_eval(source, root, scene_id, stride, max_frames, width):
             frames.append(dict(name=name, T_wc=poses[index].tolist()))
     finally:
         capture.release()
-    train = [frame["name"] for i, frame in enumerate(frames, 1) if i % 8]
-    test = [frame["name"] for i, frame in enumerate(frames, 1) if i % 8 == 0]
+    train = [frame["name"] for i, frame in zip(wanted, frames) if i not in test_ids]
+    test = [frame["name"] for i, frame in zip(wanted, frames) if i in test_ids]
     metadata = dict(scene_id=scene_id, width=width, height=height, K=K.tolist(),
                     depth_scale=1000, frames=frames, train=train, test=test)
+    if reference.get("train"):
+        pilot_train = reference["train"]
+        validation = pilot_train[3::7]
+        metadata["splat_validation"] = validation
+        metadata["splat_initialization"] = [name for name in pilot_train if name not in validation]
     camera_file = target / "cameras.json"
     camera_file.write_text(json.dumps(metadata))
     scene = load_eval_scene(root)
@@ -207,7 +246,8 @@ def stage_eval(source, root, scene_id, stride, max_frames, width):
     metadata.update(axis_flip=bool(flip), alignment_median_m=min(candidates))
     camera_file.write_text(json.dumps(metadata, indent=2))
     return {key: metadata[key] for key in ("scene_id", "train", "test", "axis_flip",
-                                          "alignment_median_m")}
+                                          "alignment_median_m", "splat_validation",
+                                          "splat_initialization") if key in metadata}
 
 
 def main():
@@ -222,24 +262,27 @@ def main():
     parser.add_argument("--max-frames", type=int, default=80)
     parser.add_argument("--width", type=int, default=960)
     parser.add_argument("--segmentation-only", action="store_true")
+    parser.add_argument("--top100", action="store_true",
+                        help="use the official ScanNet++ benchmark class order")
     parser.add_argument("--include-split", type=Path,
-                        help="previous splits.json whose segmentation scene IDs must be retained")
+                        help="preserve the scene IDs and any evaluation view assignments")
     args = parser.parse_args()
     shared, root = args.shared.resolve(strict=True), args.out.resolve()
     root.mkdir(parents=True)
-    previous = None
-    if args.include_split:
-        previous = json.loads(args.include_split.read_text())["segmentation"]
+    previous = json.loads(args.include_split.read_text()) if args.include_split else {}
+    scannet = shared / "scannet_plus_plus"
+    top100 = scannet / "metadata" / "semantic_benchmark" / "top100.txt"
     splits = stage_segmentation(shared / "segmentation", root / "segmentation",
                                 args.scene, args.seed, args.train_count, args.val_count,
-                                include=previous)
+                                include=previous.get("segmentation"),
+                                top100=top100 if args.top100 else None)
     if args.segmentation_only:
         (root / "splits.json").write_text(json.dumps(dict(
             seed=args.seed, segmentation=splits, excluded_scene=args.scene), indent=2))
         print(f"Staged {args.train_count}/{args.val_count} segmentation scenes at {root}", flush=True)
         return
-    evaluation = stage_eval(shared / "scannet_plus_plus" / "data" / args.scene,
-                            root, args.scene, args.frame_stride, args.max_frames, args.width)
+    evaluation = stage_eval(scannet / "data" / args.scene, root, args.scene, args.frame_stride,
+                            args.max_frames, args.width, previous.get("evaluation"))
     (root / "splits.json").write_text(json.dumps(dict(seed=args.seed, segmentation=splits,
                                                     evaluation=evaluation), indent=2))
     print(f"Staged {args.train_count}/{args.val_count} scenes and {len(evaluation['train'])}/"
