@@ -64,6 +64,8 @@ def main() -> int:
     ap.add_argument("--obstacle-class", action="append", type=int,
                     help="Part E obstacle class ID; repeat for each class (default: all)")
     ap.add_argument("--tsdf-voxel-size", type=float, default=0.04)
+    ap.add_argument("--tsdf-max-resolution", type=int, default=256,
+                    help="maximum number of TSDF cells per axis in Part E")
     ap.add_argument("--device", default="cuda")
     ap.add_argument("--recon-threshold", type=float, default=0.05,
                     help="One threshold for C3 and D3, so the splat and "
@@ -74,6 +76,8 @@ def main() -> int:
     args = ap.parse_args()
     if args.gt_samples < 1:
         ap.error("--gt-samples must be positive")
+    if args.tsdf_max_resolution < 1:
+        ap.error("--tsdf-max-resolution must be positive")
 
     if not args.data.exists():
         print(f"error: {args.data} does not exist. Run fetch_data.py. Note the "
@@ -349,7 +353,8 @@ def _run_part(part, args, manifest, table) -> None:
         start = time.perf_counter()
         tsdf = downstream.TSDFOccupancy([scene.depth(view) for view in scene.train],
                                         scene.poses(scene.train), scene.K,
-                                        voxel_size_m=args.tsdf_voxel_size, robot_radius_m=radius)
+                                        voxel_size_m=args.tsdf_voxel_size, robot_radius_m=radius,
+                                        max_resolution=args.tsdf_max_resolution)
         tsdf_s = time.perf_counter() - start
         queries = [downstream.SegmentationOccupancy(xyz, labels, obstacle, radius),
                    downstream.SplatOccupancy(splats, radius),
@@ -373,6 +378,8 @@ def _run_part(part, args, manifest, table) -> None:
                                      row["false_negative_rate"]]
         save_json("occupancy", dict(radius_m=radius, seed=args.seed, n_queries=len(points),
                                    obstacle_classes=obstacle, tsdf_voxel_size_m=args.tsdf_voxel_size,
+                                   tsdf_resolution=tsdf.tsdf.shape[0],
+                                   tsdf_max_resolution=args.tsdf_max_resolution,
                                    representations=stats, lower_fn_rate_ranking_flips=flips))
 
 

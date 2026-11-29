@@ -91,6 +91,11 @@ and its environment in your home directory. The job reads the same shared data.
   of 4, 8, 16, 32, and 64 non-test views. **E** uses the shared scene split,
   with sensor LiDAR depth for TSDF and the segmentation cloud. C, D and E use
   the aligned mesh as ground truth for their evaluations.
+- **E** uses 4 cm TSDF voxels with a 288-cell per-axis cap. To rerun E from a
+  formal run whose B, C, and D results are already saved, submit
+  `scripts/greatlakes_part_e.sbatch` with the repo path and the existing run
+  directory as its two arguments. It writes a new `results/e-<job_id>`
+  directory within that run.
 - The earlier 2,878-label and 40-view results are pilot measurements. The
   top-100 and dense-view scores must come from a fresh run of this configuration.
   Because the resolution and test pool also change, the pilot-to-dense score

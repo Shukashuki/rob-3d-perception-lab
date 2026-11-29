@@ -18,7 +18,7 @@ export MAX_JOBS=4 PYTHONUNBUFFERED=1
 nvidia-smi -L
 python scripts/check_env.py --gpu
 experiment_args=(--epochs 40 --seg-patience 5 --seg-min-epochs 10 --splat-iterations 30000
-    --splat-early-stop --vggt-views 4 8 16 32 64 --vggt-warmup)
+    --splat-early-stop --vggt-views 4 8 16 32 64 --vggt-warmup --tsdf-max-resolution 288)
 if [[ ${ROB498_PILOT:-0} == 1 ]]; then
     experiment_args=(--epochs 2 --splat-iterations 300 --gt-samples 5000 --vggt-views 4 8 12 16)
 else
